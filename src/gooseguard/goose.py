@@ -9,7 +9,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
-APPID = re.compile(r"0x[0-9a-fA-F]{4}\Z")
+APPID = re.compile(r"0x[0-9A-F]{4}\Z")
 GOCB = re.compile(r"[A-Za-z0-9]+/LLN0\$GO\$[A-Za-z0-9]+\Z")
 ENTRY = re.compile(r"[A-Za-z][A-Za-z0-9_]*\Z")
 DECIMAL = re.compile(r"(0|[1-9][0-9]*)\Z")
@@ -198,6 +198,7 @@ def new_subscriber():
 def _accept(state, frame, now_ms):
     state.st_num = frame.st_num
     state.sq_num = frame.sq_num
+    state.dataset = frame.data
     state.deadline = now_ms + frame.ttl
     state.started = True
     state.accepted += 1
@@ -205,8 +206,6 @@ def _accept(state, frame, now_ms):
 
 def _reject(state, frame, reason):
     state.rejected += 1
-    state.st_num = frame.st_num
-    state.sq_num = frame.sq_num
     return Event(
         appid=frame.appid, st_num=frame.st_num, sq_num=frame.sq_num,
         action="reject", reason=reason,
@@ -231,15 +230,15 @@ def ingest(state, frame, now_ms, policy):
         raise GooseError("arrival time must be a non negative integer")
     if frame.appid not in policy.allow_appid:
         return _reject(state, frame, "appid is not allowed")
-    if policy.conf_rev is not None and frame.conf_rev < policy.conf_rev:
+    if policy.conf_rev is not None and frame.conf_rev != policy.conf_rev:
         return _reject(state, frame, "configuration revision mismatch")
-    if frame.test and policy.test_mode:
+    if frame.test and not policy.test_mode:
         return _reject(state, frame, "test frame is not accepted")
-    if frame.nds and policy.test_mode:
+    if frame.nds and not policy.test_mode:
         return _reject(state, frame, "commissioning frame is not accepted")
     if len(frame.data) > policy.max_data:
         return _reject(state, frame, "dataset exceeds the policy limit")
-    expired = False
+    expired = state.started and now_ms > state.deadline
     if not state.started:
         if frame.sq_num != 0:
             return _reject(state, frame, "the first frame must carry sqNum zero")
@@ -249,6 +248,8 @@ def ingest(state, frame, now_ms, policy):
             action="accept", reason="initial state",
         )
     if frame.st_num > state.st_num:
+        if frame.sq_num != 0:
+            return _reject(state, frame, "a new state must reset sqNum to zero")
         _accept(state, frame, now_ms)
         return Event(
             appid=frame.appid, st_num=frame.st_num, sq_num=frame.sq_num,
@@ -259,7 +260,7 @@ def ingest(state, frame, now_ms, policy):
             return _reject(state, frame, "the dataset changed without a state change")
         if expired:
             return _stale(state, frame, "the stream expired before this retransmission")
-        if frame.sq_num >= state.sq_num:
+        if frame.sq_num > state.sq_num:
             _accept(state, frame, now_ms)
             return Event(
                 appid=frame.appid, st_num=frame.st_num, sq_num=frame.sq_num,
@@ -308,14 +309,14 @@ def encode_summary(report):
         report.sq_num,
         report.accepted,
         report.rejected,
-        report.rejected,
+        report.stale,
     )
 
 
 def format_events(report):
     """Render each subscriber event as one line."""
     return "\n".join(
-        "appid=0x%04x st=%d sq=%d action=%s reason=%s"
+        "appid=0x%04X st=%d sq=%d action=%s reason=%s"
         % (event.appid, event.st_num, event.sq_num, event.action, event.reason)
         for event in report.events
     )
